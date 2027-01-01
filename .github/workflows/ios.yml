@@ -1,0 +1,62 @@
+name: iOS app
+on:
+  push:
+    branches: [main]
+    paths: ["ios/**", "tools/fake_ultimate.py", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["ios/**", "tools/fake_ultimate.py", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v5
+      - name: Pick the simulators
+        run: |
+          xcodebuild -version
+          python3 - <<'EOF' >> "$GITHUB_ENV"
+          import json, subprocess
+          runtimes = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
+          newest = max((k for k in runtimes if ".iOS-" in k and runtimes[k]), key=lambda k: [int(n) for n in k.split(".iOS-")[1].split("-")])
+          for name, start in ("IPAD", "iPad Pro 11"), ("IPHONE", "iPhone"):
+              print(f"{name}={next(d['udid'] for d in runtimes[newest] if d['name'].startswith(start))}")
+          EOF
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing -project C64Touch.xcodeproj -scheme C64Touch -destination "id=$IPAD" \
+            -derivedDataPath /tmp/derived CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES 2>&1 | tee /tmp/build.log | grep -E "error:|warning:|BUILD" | sort -u
+      - name: Test on an iPad and an iPhone
+        run: |
+          python3 ../tools/fake_ultimate.py --bind 127.0.0.1 --port 8064 &
+          set -o pipefail
+          for device in "$IPAD" "$IPHONE"; do
+            xcodebuild test-without-building -project C64Touch.xcodeproj -scheme C64Touch -destination "id=$device" -parallel-testing-enabled NO \
+              -derivedDataPath /tmp/derived -resultBundlePath "/tmp/results/$device.xcresult" 2>&1 | grep -E "error:|Test [Cc]ase|Executed|TEST"
+          done
+      - name: Say what failed
+        if: failure()
+        run: |
+          grep -hE "error:" /tmp/build.log | sort -u | head -20 | while read -r line; do echo "::error::$line"; done
+      - name: Screenshots
+        if: always()
+        run: |
+          mkdir -p /tmp/screenshots
+          for bundle in /tmp/results/*.xcresult; do
+            xcrun xcresulttool export attachments --path "$bundle" --output-path "/tmp/screenshots/$(basename "$bundle" .xcresult)" || true
+          done
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: screenshots
+          path: /tmp/screenshots
+          if-no-files-found: ignore

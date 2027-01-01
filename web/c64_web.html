@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<!-- The page of c64_web.c. For Safari on iOS 9 too: ECMAScript 5 only, and no CSS from after 2015. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>C64</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #bbb; font: 15px -apple-system, Helvetica, Arial, sans-serif; }
+body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+#screen, #bar, #note { position: absolute; }
+#screen { touch-action: none; }
+button { display: block; box-sizing: border-box; width: 72px; height: 44px; margin: 0 0 8px; padding: 0; border: 0; border-radius: 8px; background: #333; color: #ddd; font: inherit; -webkit-appearance: none; }
+button:active { background: #6d6aef; }
+.row button { float: left; margin: 0 8px 0 0; }
+#speed { font-size: 12px; line-height: 16px; white-space: pre; }
+#note { left: 10%; right: 10%; top: 40%; text-align: center; pointer-events: none; }
+#note span { display: inline-block; padding: 12px 18px; border-radius: 8px; background: #333; background: rgba(40, 40, 40, .9); color: #fff; }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+<div id="bar">
+<button id="menu">Menu</button><button id="borders">Borders</button><button id="colors">Colors</button>
+<div id="speed"></div>
+</div>
+<div id="note"></div>
+<script>
+(function () {
+'use strict';
+var LINE = 192, WIDTH = 384, MOST = 272;            // bytes and pixels in a line; the most lines (PAL)
+var frame = new Uint8Array(LINE * MOST);            // two pixels a byte, the left one in the low half
+var height = 240, dirtyFrom = 0, dirtyTo = MOST;    // lines that changed since they were drawn
+var palettes = [], canvas = byId('screen'), socket = null, state = 'connecting', problem = '';
+var borders = remembered('borders', '1') === '1', colors = remembered('colors', 'ultimate');
+var waiting = 0, asked = false;                     // pictures that aren't drawn yet; whether a drawing is due
+var count = 0, bytes = 0, work = 0, since = Date.now();
+
+function byId(id) { return document.getElementById(id); }
+function remembered(name, otherwise) { try { return localStorage.getItem(name) || otherwise; } catch (e) { return otherwise; } }
+function remember(name, value) { try { localStorage.setItem(name, value); } catch (e) {} } // fails in private mode
+
+// ---- the picture
+
+// Which part of it shows. Without borders, eight pixels of them stay, so that the screen's edge can be touched.
+function view() {
+    return borders ? { x: 0, y: 0, w: WIDTH, h: height } : { x: 24, y: (height === MOST ? 35 : 20) - 8, w: 336, h: 216 };
+}
+
+// See encode() in c64_web.c
+function decode(m) {
+    var h = m[0] << 8 | m[1], i = 2, at = 0, op, n, k, first = -1, last = 0;
+    if (h !== height) { height = h; layout(); }
+    while (i < m.length) {
+        op = m[i] >> 6;
+        n = (m[i++] & 63) + 1;
+        if (n === 64) { n = m[i] << 8 | m[i + 1]; i += 2; }
+        if (op) {
+            if (first < 0) first = at;
+            last = at + n;
+            if (op === 1) {
+                if (n > 32) frame.set(m.subarray(i, i + n), at);
+                else for (k = 0; k < n; k++) frame[at + k] = m[i + k];
+                i += n;
+            } else {
+                for (k = m[i++]; at < last; at++) frame[at] = k;
+                continue;
+            }
+        }
+        at += n;
+    }
+    if (first >= 0) {
+        dirtyFrom = Math.min(dirtyFrom, Math.floor(first / LINE));
+        dirtyTo = Math.max(dirtyTo, Math.ceil(last / LINE));
+    }
+}
+
+function palette() {
+    for (var i = 0; i < palettes.length; i++) if (palettes[i].name === colors) return palettes[i].rgb;
+    return palettes.length ? palettes[0].rgb : [];
+}
+
+// The graphics chip looks the colors up, so a picture costs the browser little more than its changes.
+function chipPainter() {
+    var options = { alpha: false, antialias: false, depth: false, preserveDrawingBuffer: true };
+    var gl = canvas.getContext('webgl', options) || canvas.getContext('experimental-webgl', options);
+    if (!gl) return null;
+    function shader(kind, text) {
+        var s = gl.createShader(kind);
+        gl.shaderSource(s, text);
+        gl.compileShader(s);
+        gl.attachShader(program, s);
+    }
+    function texture(unit, w, h, format, data) {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, format, gl.UNSIGNED_BYTE, data);
+    }
+    var program = gl.createProgram();
+    shader(gl.VERTEX_SHADER, 'attribute vec2 corner; uniform vec4 view; varying highp vec2 at;' +
+        'void main() { at = view.xy + vec2(corner.x, 1. - corner.y) * view.zw; gl_Position = vec4(corner * 2. - 1., 0., 1.); }');
+    shader(gl.FRAGMENT_SHADER, 'precision highp float; varying vec2 at; uniform sampler2D picture, colors;' +
+        'void main() { float x = floor(at.x);' +
+        'float two = floor(texture2D(picture, vec2((floor(x / 2.) + .5) / 192., (floor(at.y) + .5) / 272.)).r * 255. + .5);' +
+        'float left = floor(two / 16.);' +
+        'float color = mod(x, 2.) > .5 ? left : two - 16. * left;' +
+        'gl_FragColor = vec4(texture2D(colors, vec2((color + .5) / 16., .5)).rgb, 1.); }');
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(gl.getAttribLocation(program, 'corner'));
+    gl.vertexAttribPointer(gl.getAttribLocation(program, 'corner'), 2, gl.FLOAT, false, 0, 0);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    texture(1, 16, 1, gl.RGB, new Uint8Array(48));
+    texture(0, LINE, MOST, gl.LUMINANCE, frame);    // stays the one that texSubImage2D changes
+    gl.uniform1i(gl.getUniformLocation(program, 'picture'), 0);
+    gl.uniform1i(gl.getUniformLocation(program, 'colors'), 1);
+    canvas.addEventListener('webglcontextlost', function () { location.reload(); });
+    return {
+        name: 'WebGL',
+        colors: function (rgb) {
+            var data = new Uint8Array(48);
+            rgb.forEach(function (c, i) { data[i * 3] = c >> 16; data[i * 3 + 1] = c >> 8; data[i * 3 + 2] = c; });
+            gl.activeTexture(gl.TEXTURE1);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 16, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, data);
+            gl.activeTexture(gl.TEXTURE0);
+        },
+        paint: function (from, to) {
+            var v = view();
+            if (to > from) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, from, LINE, to - from, gl.LUMINANCE, gl.UNSIGNED_BYTE, frame.subarray(from * LINE, to * LINE));
+            gl.viewport(0, 0, canvas.width, canvas.height);
+            gl.uniform4f(gl.getUniformLocation(program, 'view'), v.x, v.y, v.w, v.h);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
+    };
+}
+
+// Without WebGL
+function plainPainter() {
+    var small = document.createElement('canvas'), to = canvas.getContext('2d'), of, image, pixels, lookup = new Uint32Array(16);
+    small.width = WIDTH;
+    small.height = MOST;
+    of = small.getContext('2d');
+    image = of.createImageData(WIDTH, MOST);
+    pixels = new Uint32Array(image.data.buffer);
+    return {
+        name: 'canvas',
+        colors: function (rgb) {
+            rgb.forEach(function (c, i) { lookup[i] = 0xff000000 | (c & 255) << 16 | c & 0xff00 | c >> 16; });
+        },
+        paint: function (from, end) {
+            var v = view(), i, o = from * WIDTH, stop = end * LINE;
+            for (i = from * LINE; i < stop; i++) {
+                pixels[o++] = lookup[frame[i] & 15];
+                pixels[o++] = lookup[frame[i] >> 4];
+            }
+            if (end > from) of.putImageData(image, 0, 0, 0, from, WIDTH, end - from);
+            to.imageSmoothingEnabled = to.webkitImageSmoothingEnabled = false;
+            to.drawImage(small, v.x, v.y, v.w, v.h, 0, 0, canvas.width, canvas.height);
+        }
+    };
+}
+
+var painter = location.search !== '?plain' && chipPainter() || plainPainter();
+
+function draw() {
+    var begin = Date.now();
+    asked = false;
+    painter.paint(dirtyFrom, dirtyTo);
+    dirtyFrom = MOST;
+    dirtyTo = 0;
+    for (; waiting; waiting--) { count++; send([0]); }
+    work += Date.now() - begin;
+}
+
+function drawSoon() {
+    if (!asked) { asked = true; requestAnimationFrame(draw); }
+}
+
+function layout() {
+    var W = window.innerWidth, H = window.innerHeight, v = view(), shape = v.w * (height === MOST ? 0.9365 : 0.75) / v.h;
+    var wide = W > H, room = wide ? 88 : 60, w, h, k, bar = byId('bar');
+    var most = wide ? W - room : W, high = wide ? H : H - room;
+    w = Math.min(most, high * shape);
+    h = w / shape;
+    // Whole pixels here, and the browser fits them to the screen: that makes them sharp and even.
+    k = Math.max(1, Math.min(4, Math.ceil(w * (window.devicePixelRatio || 1) / v.w)));
+    if (canvas.width !== v.w * k || canvas.height !== v.h * k) { canvas.width = v.w * k; canvas.height = v.h * k; }
+    canvas.style.width = Math.round(w) + 'px';
+    canvas.style.height = Math.round(h) + 'px';
+    canvas.style.left = Math.round(wide ? room + (most - w) / 2 : (W - w) / 2) + 'px';
+    canvas.style.top = Math.round(wide ? (H - h) / 2 : room) + 'px';
+    bar.className = wide ? '' : 'row';
+    bar.style.left = bar.style.top = '8px';
+    window.scrollTo(0, 0);
+    drawSoon();
+}
+
+// ---- the connection
+
+function send(list) {
+    if (socket && socket.readyState === 1) socket.send(new Uint8Array(list).buffer);
+}
+
+function note() {
+    var words = problem || { playing: '', connecting: 'Connecting', waiting: 'No picture yet. Is the C64 on?',
+        failed: 'The stream server doesn\'t answer' }[state], box = byId('note');
+    box.textContent = '';
+    if (words) box.appendChild(document.createElement('span')).textContent = words;
+}
+
+var problemTimer;
+function told(text) {
+    var at = text.indexOf(' '), what = text.slice(0, at), rest = text.slice(at + 1);
+    if (what === 'palettes') {
+        palettes = rest.split(';').map(function (p) {
+            var parts = p.split(':');
+            return { name: parts[0], rgb: parts[1].split(',').map(function (c) { return parseInt(c, 16); }) };
+        });
+        recolor();
+    } else if (what === 'state') {
+        state = rest;
+    } else if (what === 'problem') {
+        problem = rest;
+        clearTimeout(problemTimer);
+        problemTimer = setTimeout(function () { problem = ''; note(); }, 4000);
+    }
+    note();
+}
+
+function recolor() {
+    painter.colors(palette());
+    dirtyFrom = 0;
+    dirtyTo = MOST;
+    drawSoon();
+}
+
+function connect() {
+    if (document.hidden || socket) return;
+    var mine = socket = new WebSocket('ws://' + location.host + '/');
+    mine.binaryType = 'arraybuffer';
+    mine.onopen = function () {
+        frame = new Uint8Array(LINE * MOST);        // what the other side thinks we have
+        dirtyFrom = 0;
+        dirtyTo = MOST;
+        waiting = 0;
+    };
+    mine.onmessage = function (e) {
+        if (socket !== mine) return;
+        if (typeof e.data === 'string') return told(e.data);
+        var begin = Date.now();
+        bytes += e.data.byteLength;
+        decode(new Uint8Array(e.data));
+        waiting++;
+        drawSoon();
+        work += Date.now() - begin;
+    };
+    mine.onclose = function () {
+        if (socket !== mine) return;
+        socket = null;
+        state = 'connecting';
+        note();
+        setTimeout(connect, 1000);
+    };
+}
+
+document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+        up();
+        if (socket) socket.close();
+    } else {
+        connect();
+    }
+});
+
+setInterval(function () {
+    var t = Date.now(), s = (t - since) / 1000;
+    byId('speed').textContent = Math.round(count / s) + ' fps\n' + (bytes * 8 / s / 1e6).toFixed(2) + ' Mbit/s\n' +
+        (count ? (work / count).toFixed(1) : '-') + ' ms ' + painter.name;
+    count = bytes = work = 0;
+    since = t;
+}, 2000);
+
+// ---- touches
+
+var finger = null, place = [0, 0, 0, 0];
+
+function report(down, x, y) {
+    var r = canvas.getBoundingClientRect(), v = view();
+    function share(at, from, size, first, part, whole) {
+        return Math.round((first + Math.max(0, Math.min(1, (at - from) / size)) * part) / whole * 65535);
+    }
+    x = share(x, r.left, r.width, v.x, v.w, WIDTH);
+    y = share(y, r.top, r.height, v.y, v.h, height);
+    place = [x >> 8, x & 255, y >> 8, y & 255];
+    send([1, down].concat(place));
+}
+
+function up() {
+    if (finger === null) return;
+    finger = null;
+    send([1, 0].concat(place));
+}
+
+function ours(e) {
+    for (var i = 0; i < e.changedTouches.length; i++) if (e.changedTouches[i].identifier === finger) return e.changedTouches[i];
+    return null;
+}
+
+function on(target, kind, action) { target.addEventListener(kind, action, { passive: false }); } // iOS 9 takes this for true
+
+on(canvas, 'touchstart', function (e) {
+    e.preventDefault();
+    if (finger !== null) return;
+    finger = e.changedTouches[0].identifier;
+    report(1, e.changedTouches[0].clientX, e.changedTouches[0].clientY);
+});
+on(canvas, 'touchmove', function (e) {
+    var t = ours(e);
+    e.preventDefault();
+    if (t) report(1, t.clientX, t.clientY);
+});
+on(canvas, 'touchend', function (e) { e.preventDefault(); if (ours(e)) up(); });
+on(canvas, 'touchcancel', function (e) { if (ours(e)) up(); });
+on(document, 'touchmove', function (e) { e.preventDefault(); }); // or the page bounces
+on(document, 'gesturestart', function (e) { e.preventDefault(); });
+
+// The same with a mouse
+on(canvas, 'mousedown', function (e) { if (finger === null && !e.button) { finger = 'mouse'; report(1, e.clientX, e.clientY); } });
+on(document, 'mousemove', function (e) { if (finger === 'mouse') report(1, e.clientX, e.clientY); });
+on(document, 'mouseup', function () { if (finger === 'mouse') up(); });
+on(canvas, 'contextmenu', function (e) { e.preventDefault(); });
+
+byId('menu').onclick = function () {
+    if (confirm('Go back to the TeensyROM\'s menu? The running program ends, and what it hasn\'t saved is lost.')) send([2]);
+};
+byId('borders').onclick = function () { borders = !borders; remember('borders', borders ? '1' : '0'); layout(); };
+byId('colors').onclick = function () {
+    for (var i = 0; i < palettes.length; i++) if (palettes[i].name === colors) break;
+    if (!palettes.length) return;
+    colors = palettes[(i + 1) % palettes.length].name;
+    remember('colors', colors);
+    recolor();
+};
+window.addEventListener('resize', layout);
+window.addEventListener('orientationchange', layout);
+layout();
+note();
+connect();
+}());
+</script>
+</body>
+</html>

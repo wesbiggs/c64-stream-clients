@@ -1,0 +1,16 @@
+# Install to /etc/systemd/system/c64-web.service
+[Unit]
+Description=The C64's picture and touch screen in a web browser (TCP 8064)
+After=network.target
+
+[Service]
+# Other options go into /etc/default/c64-web, as OPTIONS=...
+EnvironmentFile=-/etc/default/c64-web
+ExecStart=/usr/local/bin/c64_web $OPTIONS
+Restart=on-failure
+RestartSec=5
+DynamicUser=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

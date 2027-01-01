@@ -98,7 +98,7 @@ Commands on TCP port 2112, the TeensyROM's own. It can also be a program that pa
 
 An ack is `CC 64`. A refusal is `7F 9B` and a line of text that says why; the connection stays usable. After anything else, or a text with `Timeout!`, the clients close the connection and open another.
 
-> MouseInput isn't in the TeensyROM's official firmware as of January 2027, so touch needs firmware that has it. The other commands need a TeensyROM+.
+> MouseInput isn't in the TeensyROM's official firmware as of January 2027, so touch needs firmware built from a branch that has it, such as [`feat/lightpen-dma` in this fork](https://github.com/wesbiggs/TeensyROM/blob/feat/lightpen-dma/docs/ControlComms.md). The other commands need a TeensyROM+.
 
 ### MouseInput
 

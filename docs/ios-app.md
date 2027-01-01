@@ -17,7 +17,7 @@ C64 Touch shows the C64's picture on an iPad or iPhone, plays its sound, and sen
 
 What each side needs:
 
-- **TeensyROM+:** firmware with [MouseInput](protocol.md#mouseinput) for touch and trackpad, which the official one doesn't have as of January 2027. Its TCP listener must be on.
+- **TeensyROM+:** firmware with [MouseInput](protocol.md#mouseinput) for touch and trackpad, which the official one doesn't have as of January 2027. [This fork's `feat/lightpen-dma`](https://github.com/wesbiggs/TeensyROM/blob/feat/lightpen-dma/docs/ControlComms.md) has it. Its TCP listener must be on.
 - **Stream server:** a program that has the C64's picture and sends it [as the protocol describes](protocol.md#start-and-stop-on-a-stream-server). The app has one address for both, so the TeensyROM's commands must be reachable there too, on TCP port 2112.
 - **Ultimate:** Web Remote Control Service on, in its Network Services menu. Firmware 1.2 (C64 Ultimate) or 3.15 (Ultimate 64) for the joystick and real keys, and 1.2.1 for touch and trackpad on a C64 Ultimate. With older firmware, keys are typed through the KERNAL. The Ultimate sends to one receiver at a time.
 

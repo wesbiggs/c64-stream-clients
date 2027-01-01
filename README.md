@@ -42,3 +42,7 @@ GitHub also runs the app in an iPad and an iPhone simulator when `ios/` changes.
 ## Related projects
 
 [C64 Ultimate Toolbox](https://github.com/amiantos/c64-ultimate-toolbox) is an open source viewer for the Mac. Its way of using the Ultimate's input was a guide, but no code was taken from it. [c64stream](https://github.com/chrisgleissner/c64stream) brings the same streams into OBS.
+
+## License
+
+[MIT](LICENSE)
